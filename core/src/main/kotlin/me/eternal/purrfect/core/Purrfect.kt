@@ -2,10 +2,12 @@ package me.eternal.purrfect.core
 
 import me.eternal.purrfect.common.scripting.JSModule
 import android.app.Activity
+import android.app.Application
 import android.content.Context
 import android.content.Intent
 import android.content.res.Resources
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import androidx.compose.foundation.layout.BoxScope
@@ -154,17 +156,28 @@ class Purrfect {
                 }
 
                 hookMainActivity("onPostCreate") {
-                    appContext.mainActivity = this
-                    pendingMappingsBlockReason?.let { reason ->
-                        handleVisibleMappingsBlock(this, reason)
-                        return@hookMainActivity
-                    }
-                    if (!appContext.mappings.isMappingsLoaded) return@hookMainActivity
-                    if (appContext.mappings.isMappingsOutdated()) return@hookMainActivity
-                    appContext.isMainActivityPaused = false
-                    onActivityCreate(this)
-                    appContext.actionManager.onNewIntent(intent)
+                    dispatchActivityCreate(this)
                 }
+
+                // Base-class Activity.onPostCreate is not reliably delivered for Snapchat
+                // activities that are restored after a process/device restart. That left
+                // features initialized but never activated until Snapchat app data was
+                // cleared. Application.ActivityLifecycleCallbacks is dispatched by the
+                // framework Instrumentation for every activity (including restored ones),
+                // so it is the primary trigger; the onPostCreate hook above is a fallback.
+                // dispatchActivityCreate() deduplicates per activity instance.
+                (appContext.androidContext.applicationContext as? Application)
+                    ?.registerActivityLifecycleCallbacks(object : Application.ActivityLifecycleCallbacks {
+                        override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) =
+                            dispatchActivityCreate(activity)
+                        override fun onActivityResumed(activity: Activity) =
+                            dispatchActivityCreate(activity)
+                        override fun onActivityStarted(activity: Activity) {}
+                        override fun onActivityPaused(activity: Activity) {}
+                        override fun onActivityStopped(activity: Activity) {}
+                        override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) {}
+                        override fun onActivityDestroyed(activity: Activity) {}
+                    })
 
                 hookMainActivity("onPause") {
                     appContext.bridgeClient.closeOverlay()
@@ -484,6 +497,32 @@ class Purrfect {
         } else {
             Handler(Looper.getMainLooper()).postDelayed(terminate, delayMs)
         }
+    }
+
+    // Snapchat activities already dispatched to onActivityCreate, so the
+    // ActivityLifecycleCallbacks path and the legacy onPostCreate hook cannot double-fire
+    // for the same instance. Weakly held so activities are not leaked.
+    private val dispatchedActivities: MutableSet<Activity> =
+        java.util.Collections.newSetFromMap(java.util.WeakHashMap<Activity, Boolean>())
+
+    // Single entry point for turning features on for a Snapchat activity. Replaces the
+    // previous direct onActivityCreate() call from the fragile onPostCreate hook.
+    private fun dispatchActivityCreate(activity: Activity) {
+        if (!isBridgeInitialized) return
+        if (activity.packageName != Constants.SNAPCHAT_PACKAGE_NAME) return
+        appContext.mainActivity = activity
+        pendingMappingsBlockReason?.let { reason ->
+            handleVisibleMappingsBlock(activity, reason)
+            return
+        }
+        if (!appContext.mappings.isMappingsLoaded) return
+        if (appContext.mappings.isMappingsOutdated()) return
+        synchronized(dispatchedActivities) {
+            if (!dispatchedActivities.add(activity)) return
+        }
+        appContext.isMainActivityPaused = false
+        onActivityCreate(activity)
+        appContext.actionManager.onNewIntent(activity.intent)
     }
 
     private fun onActivityCreate(activity: Activity) {
